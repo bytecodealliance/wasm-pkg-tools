@@ -46,6 +46,7 @@ sha2 = { workspace = true }
 rstest = { workspace = true }
 glob = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "process"] }
+wit-component = { workspace = true, features = ["dummy-module"] }
 
 [lints]
 workspace = true

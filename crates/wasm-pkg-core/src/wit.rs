@@ -10,6 +10,7 @@ use anyhow::{Context as _, Result, bail};
 use indexmap::IndexMap;
 use petgraph::{Direction, data::Build};
 use semver::{Version, VersionReq};
+use tokio::io::AsyncReadExt as _;
 use wasm_metadata::{AddMetadata, AddMetadataField};
 use wasm_pkg_client::{
     PackageRef,
@@ -405,7 +406,10 @@ async fn write_wasm_deps(
             // Right now WIT packages include all of their dependencies, so we don't need to fetch
             // those too. In the future, we'll need to look for unsatisfied dependencies and fetch
             // them
-            DecodedDependency::Wasm { resolution, .. } => {
+            DecodedDependency::Wasm {
+                resolution,
+                decoded,
+            } => {
                 // This is going to be written to a single file, so we don't create a directory here
                 // NOTE(thomastaylor312): This janky looking thing is to avoid chopping off the
                 // patch number from the release. Once `add_extension` is stabilized, we can use
@@ -413,23 +417,36 @@ async fn write_wasm_deps(
                 let mut file_name = output_path.file_name().unwrap().to_owned();
                 file_name.push(".wasm");
                 output_path.set_file_name(file_name);
-                match resolution {
+                let bytes = match resolution {
                     DependencyResolution::Local(local) => {
                         let meta = tokio::fs::metadata(&local.path).await?;
                         if !meta.is_file() {
                             anyhow::bail!("Local dependency is not single wit package file");
                         }
-                        tokio::fs::copy(&local.path, output_path)
+                        tokio::fs::read(&local.path)
                             .await
-                            .context("Unable to copy local dependency")?;
+                            .context("Unable to read local dependency")?
                     }
                     DependencyResolution::Registry(registry) => {
                         let mut reader = registry.fetch().await?;
-                        let mut output_file = tokio::fs::File::create(output_path).await?;
-                        tokio::io::copy(&mut reader, &mut output_file).await?;
-                        output_file.sync_all().await?;
+                        let mut bytes = Vec::new();
+                        reader.read_to_end(&mut bytes).await?;
+                        bytes
                     }
-                }
+                };
+                // A compiled component is written as the package it exports, as decoded
+                let bytes = match wit_component::decode(&bytes)
+                    .with_context(|| format!("failed to decode dependency `{name}`"))?
+                {
+                    wit_component::DecodedWasm::Component(..) => {
+                        wit_component::encode(decoded.resolve(), decoded.package(), false)
+                            .with_context(|| format!("failed to encode dependency `{name}`"))?
+                    }
+                    wit_component::DecodedWasm::WitPackage(..) => bytes,
+                };
+                tokio::fs::write(output_path, bytes)
+                    .await
+                    .context("Unable to write dependency")?;
             }
         }
     }
