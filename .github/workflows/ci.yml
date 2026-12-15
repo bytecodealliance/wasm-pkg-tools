@@ -54,3 +54,22 @@ jobs:
       - name: Test wasm32-wasip1 build for wasm-pkg-common
         if: matrix.test_wasm_build
         run: cargo build -p wasm-pkg-common --target wasm32-wasip1
+
+  build-musl:
+    name: Build ${{ matrix.rust-target }}
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        rust-target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo install cross --locked
+      - name: Set up rust cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: ${{ matrix.rust-target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cross build -p wkg --release --target ${{ matrix.rust-target }}
