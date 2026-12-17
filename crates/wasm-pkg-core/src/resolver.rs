@@ -342,13 +342,8 @@ impl DecodedDependency<'_> {
         }
     }
 
-    /// For a compiled component, keeps only the package named like the dependency as a WIT
-    /// package: the interfaces the component exports and the packages they use. The rest of what a
-    /// component decodes to is its implementation: its own world, in a `root:component` package
-    /// that wit-component synthesizes for every component, and everything that world imports. A
-    /// package that depends on the component doesn't use it, and with it two component
-    /// dependencies would define `root:component` twice. Other dependencies are returned as they
-    /// are.
+    // Keeps only the dependency's own package from a compiled component: wit-component also
+    // decodes the component's world (into a synthesized `root:component`) and what it imports.
     fn into_exported_package(self) -> Result<Self> {
         let Self::Wasm {
             resolution,

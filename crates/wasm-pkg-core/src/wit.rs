@@ -434,7 +434,7 @@ async fn write_wasm_deps(
                         bytes
                     }
                 };
-                // A compiled component is written as the package it exports, as decoded
+                // Write a compiled component as the package it exports
                 let bytes = match wit_component::decode(&bytes)
                     .with_context(|| format!("failed to decode dependency `{name}`"))?
                 {

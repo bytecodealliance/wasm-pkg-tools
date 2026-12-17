@@ -223,9 +223,7 @@ async fn test_inline_packages(#[values(OutputType::Wasm, OutputType::Wit)] outpu
     );
 }
 
-/// The WIT of two components, `example:a` and `example:b`. Each exports its own interface and imports
-/// `example:shared/log`, so each carries its own (partial) copy of `example:shared`, as compiled
-/// components carry the WASI packages they import.
+// Each component carries its own partial copy of `example:shared`, as components do with WASI
 const COMPONENT_A: &str = r#"
 package example:a@0.1.0;
 
@@ -274,8 +272,7 @@ package example:shared@0.1.0 {
 }
 "#;
 
-/// Builds a component (not a WIT package) from the world in `wit`, as a compiler would, with a dummy core
-/// module.
+// Builds a compiled component, not a WIT package, with a dummy core module
 fn component(wit: &str) -> Vec<u8> {
     let mut resolve = Resolve::default();
     let pkg = resolve.push_source("component.wit", wit).unwrap();
@@ -302,11 +299,7 @@ fn component(wit: &str) -> Vec<u8> {
     component
 }
 
-/// A package that depends on compiled components, published to a registry. Each decodes with a
-/// synthesized `root:component` package for its own world, which must not end up in the
-/// dependencies: with two, they collide. With `with_shared`, the package also depends on
-/// `example:shared`, which the components carry partial copies of, from its own WIT: with one
-/// component, the case of bytecodealliance/wasm-pkg-tools#191 (WASI from a registry).
+// With `with_shared`, the package also depends on `example:shared` itself, like #191 with WASI
 #[rstest]
 #[tokio::test]
 async fn test_component_deps(
@@ -332,7 +325,7 @@ async fn test_component_deps(
         .await
         .unwrap();
 
-    // A local registry, `<root>/<namespace>/<name>/<version>.wasm`, holding the components
+    // A local registry holding the components
     let registry = fixture_path.join("registry");
     let mut digests = HashMap::new();
     for name in components {
@@ -403,15 +396,12 @@ async fn test_component_deps(
         .map(|name| format!("example-{name}-0.1.0"))
         .collect();
     if with_shared || matches!(output, OutputType::Wit) {
-        // WIT output writes every package the dependencies use; wasm output writes one file per
-        // dependency, each carrying what it uses
+        // WIT output writes every package used; wasm output only one file per dependency
         expected.push("example-shared-0.1.0".to_string());
     }
     assert_eq!(deps, expected, "no root-component in the deps");
 
-    // wit-parser panics on a deps directory holding a package both as WIT and inside another
-    // dependency's binary package ("attempting to re-add package"); the same happens when the
-    // dependencies are published as WIT packages, so it's not about components
+    // wit-parser panics on a package both in deps and inside another dependency, components or not
     if !(with_shared && matches!(output, OutputType::Wasm)) {
         let mut resolve = Resolve::default();
         resolve
@@ -419,7 +409,7 @@ async fn test_component_deps(
             .unwrap_or_else(|e| panic!("Should be able to parse the package with its deps: {e:#}"));
     }
 
-    // The lock file pins the components themselves: their digests are those of the .wasm files
+    // The lock file pins the components themselves
     let locked: HashMap<String, String> = lock
         .packages
         .iter()

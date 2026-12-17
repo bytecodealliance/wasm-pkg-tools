@@ -8,7 +8,7 @@ interface log {
     log: func(msg: string);
 }
 
-/// Not used by the components, so their copies of this package lack it
+// Not in the components' copies of this package
 interface extra {
     use types.{name};
     shout: func(n: name);
