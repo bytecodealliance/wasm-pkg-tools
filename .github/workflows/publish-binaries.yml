@@ -36,6 +36,12 @@ jobs:
           - rust-target: riscv64gc-unknown-linux-gnu
             os: ubuntu-latest
             cross: true
+          - rust-target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+          - rust-target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
           - rust-target: x86_64-apple-darwin
             os: macos-latest
           - rust-target: aarch64-apple-darwin
@@ -93,6 +99,12 @@ jobs:
             os: ubuntu-latest
             cross: true
           - rust-target: riscv64gc-unknown-linux-gnu
+            os: ubuntu-latest
+            cross: true
+          - rust-target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+          - rust-target: aarch64-unknown-linux-musl
             os: ubuntu-latest
             cross: true
           - rust-target: x86_64-apple-darwin
