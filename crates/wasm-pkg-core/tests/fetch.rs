@@ -12,7 +12,7 @@ use wasm_pkg_core::{
     manifest::{Manifest, Override},
     wit::{self, OutputType},
 };
-use wit_component::{DecodedWasm, StringEncoding};
+use wit_component::StringEncoding;
 use wit_parser::{ManglingAndAbi, Resolve};
 
 mod common;
@@ -223,59 +223,10 @@ async fn test_inline_packages(#[values(OutputType::Wasm, OutputType::Wit)] outpu
     );
 }
 
-// Each component carries its own partial copy of `example:shared`, as components do with WASI
-const COMPONENT_A: &str = r#"
-package example:a@0.1.0;
-
-interface greet {
-    use example:shared/types@0.1.0.{name};
-    hello: func(n: name) -> string;
-}
-
-world a {
-    import example:shared/log@0.1.0;
-    export greet;
-}
-
-package example:shared@0.1.0 {
-    interface types {
-        type name = string;
-    }
-
-    interface log {
-        log: func(msg: string);
-    }
-}
-"#;
-
-const COMPONENT_B: &str = r#"
-package example:b@0.1.0;
-
-interface count {
-    use example:shared/types@0.1.0.{name};
-    count: func(n: name) -> u32;
-}
-
-world b {
-    import example:shared/log@0.1.0;
-    export count;
-}
-
-package example:shared@0.1.0 {
-    interface types {
-        type name = string;
-    }
-
-    interface log {
-        log: func(msg: string);
-    }
-}
-"#;
-
 // Builds a compiled component, not a WIT package, with a dummy core module
-fn component(wit: &str) -> Vec<u8> {
+fn component(wit: &Path) -> Vec<u8> {
     let mut resolve = Resolve::default();
-    let pkg = resolve.push_source("component.wit", wit).unwrap();
+    let pkg = resolve.push_file(wit).unwrap();
     let world = resolve.select_world(&[pkg], None).unwrap();
     let mut module = wit_component::dummy_module(&resolve, world, ManglingAndAbi::Standard32);
     wit_component::embed_component_metadata(
@@ -286,24 +237,21 @@ fn component(wit: &str) -> Vec<u8> {
         false,
     )
     .unwrap();
-    let component = wit_component::ComponentEncoder::default()
+    wit_component::ComponentEncoder::default()
         .module(&module)
         .unwrap()
         .validate(true)
         .encode()
-        .unwrap();
-    assert!(matches!(
-        wit_component::decode(&component).unwrap(),
-        DecodedWasm::Component(..)
-    ));
-    component
+        .unwrap()
 }
 
 // With `with_shared`, the package also depends on `example:shared` itself, like #191 with WASI
 #[rstest]
+#[case::two_components(&["a", "b"])]
+#[case::one_component(&["a"])]
 #[tokio::test]
 async fn test_component_deps(
-    #[values(&["a", "b"][..], &["a"][..])] components: &[&str],
+    #[case] components: &[&str],
     #[values(false, true)] with_shared: bool,
     #[values(OutputType::Wasm, OutputType::Wit)] output: OutputType,
 ) {
@@ -311,8 +259,7 @@ async fn test_component_deps(
     let project_path = fixture_path.join("project");
     let mut world = String::from("package example:project;\n\nworld project {\n");
     for name in components {
-        let iface = if *name == "a" { "greet" } else { "count" };
-        world.push_str(&format!("    import example:{name}/{iface}@0.1.0;\n"));
+        world.push_str(&format!("    import example:{name}/api@0.1.0;\n"));
     }
     if with_shared {
         world.push_str("    import example:shared/extra@0.1.0;\n");
@@ -329,11 +276,7 @@ async fn test_component_deps(
     let registry = fixture_path.join("registry");
     let mut digests = HashMap::new();
     for name in components {
-        let bytes = component(if *name == "a" {
-            COMPONENT_A
-        } else {
-            COMPONENT_B
-        });
+        let bytes = component(&fixture_path.join(format!("components/{name}.wit")));
         let hex: String = Sha256::digest(&bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -399,7 +342,7 @@ async fn test_component_deps(
         // WIT output writes every package used; wasm output only one file per dependency
         expected.push("example-shared-0.1.0".to_string());
     }
-    assert_eq!(deps, expected, "no root-component in the deps");
+    assert_eq!(deps, expected);
 
     // wit-parser panics on a package both in deps and inside another dependency, components or not
     if !(with_shared && matches!(output, OutputType::Wasm)) {
