@@ -1,13 +1,19 @@
 use std::{collections::HashMap, path::Path};
 
 use rstest::rstest;
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
+use wasm_pkg_client::{
+    Client, Config,
+    caching::{CachingClient, FileCache},
+};
 use wasm_pkg_core::{
     lock::LockFile,
     manifest::{Manifest, Override},
     wit::{self, OutputType},
 };
-use wit_parser::Resolve;
+use wit_component::StringEncoding;
+use wit_parser::{ManglingAndAbi, Resolve};
 
 mod common;
 
@@ -215,6 +221,144 @@ async fn test_inline_packages(#[values(OutputType::Wasm, OutputType::Wit)] outpu
         0,
         "Should have the correct number of packages in the lock file"
     );
+}
+
+// Builds a compiled component, not a WIT package, with a dummy core module
+fn component(wit: &Path) -> Vec<u8> {
+    let mut resolve = Resolve::default();
+    let pkg = resolve.push_file(wit).unwrap();
+    let world = resolve.select_world(&[pkg], None).unwrap();
+    let mut module = wit_component::dummy_module(&resolve, world, ManglingAndAbi::Standard32);
+    wit_component::embed_component_metadata(
+        &mut module,
+        &resolve,
+        world,
+        StringEncoding::UTF8,
+        false,
+    )
+    .unwrap();
+    wit_component::ComponentEncoder::default()
+        .module(&module)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap()
+}
+
+// With `with_shared`, the package also depends on `example:shared` itself, like #191 with WASI
+#[rstest]
+#[case::two_components(&["a", "b"])]
+#[case::one_component(&["a"])]
+#[tokio::test]
+async fn test_component_deps(
+    #[case] components: &[&str],
+    #[values(false, true)] with_shared: bool,
+    #[values(OutputType::Wasm, OutputType::Wit)] output: OutputType,
+) {
+    let (_temp, fixture_path) = common::load_fixture("component-deps").await.unwrap();
+    let project_path = fixture_path.join("project");
+    let mut world = String::from("package example:project;\n\nworld project {\n");
+    for name in components {
+        world.push_str(&format!("    import example:{name}/api@0.1.0;\n"));
+    }
+    if with_shared {
+        world.push_str("    import example:shared/extra@0.1.0;\n");
+    }
+    world.push_str("}\n");
+    tokio::fs::create_dir_all(project_path.join("wit"))
+        .await
+        .unwrap();
+    tokio::fs::write(project_path.join("wit/world.wit"), world)
+        .await
+        .unwrap();
+
+    // A local registry holding the components
+    let registry = fixture_path.join("registry");
+    let mut digests = HashMap::new();
+    for name in components {
+        let bytes = component(&fixture_path.join(format!("components/{name}.wit")));
+        let hex: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        digests.insert(format!("example:{name}"), format!("sha256:{hex}"));
+        let dir = registry.join("example").join(name);
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("0.1.0.wasm"), bytes)
+            .await
+            .unwrap();
+    }
+    let config = Config::from_toml(&format!(
+        "default_registry = \"local\"\n\n[registry.\"local\"]\ntype = \"local\"\n\n[registry.\"local\".local]\nroot = '{}'\n",
+        registry.display()
+    ))
+    .unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let client = CachingClient::new(
+        Some(Client::new(config)),
+        FileCache::new(cache_dir.path()).await.unwrap(),
+    );
+
+    let manifest = Manifest {
+        overrides: with_shared.then(|| {
+            HashMap::from([(
+                "example:shared".to_string(),
+                Override {
+                    path: Some(fixture_path.join("shared/wit")),
+                    version: None,
+                },
+            )])
+        }),
+        ..Default::default()
+    };
+    let mut lock = LockFile::new_with_path([], project_path.join("wkg.lock"))
+        .await
+        .expect("Should be able to create a new lock file");
+
+    wit::fetch_dependencies(
+        &manifest,
+        project_path.join("wit"),
+        &mut lock,
+        client,
+        output,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("Should be able to fetch the dependencies: {e:#}"));
+
+    let mut deps_dir = tokio::fs::read_dir(project_path.join("wit/deps"))
+        .await
+        .expect("Should be able to read the deps directory");
+    let mut deps = Vec::new();
+    while let Ok(Some(entry)) = deps_dir.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        deps.push(name.trim_end_matches(".wasm").to_string());
+    }
+    deps.sort();
+    let mut expected: Vec<String> = components
+        .iter()
+        .map(|name| format!("example-{name}-0.1.0"))
+        .collect();
+    if with_shared || matches!(output, OutputType::Wit) {
+        // WIT output writes every package used; wasm output only one file per dependency
+        expected.push("example-shared-0.1.0".to_string());
+    }
+    assert_eq!(deps, expected);
+
+    // wit-parser panics on a package both in deps and inside another dependency, components or not
+    if !(with_shared && matches!(output, OutputType::Wasm)) {
+        let mut resolve = Resolve::default();
+        resolve
+            .push_dir(project_path.join("wit"))
+            .unwrap_or_else(|e| panic!("Should be able to parse the package with its deps: {e:#}"));
+    }
+
+    // The lock file pins the components themselves
+    let locked: HashMap<String, String> = lock
+        .packages
+        .iter()
+        .map(|p| (p.name.to_string(), p.versions[0].digest.to_string()))
+        .collect();
+    assert_eq!(locked, digests);
 }
 
 async fn build_component(fixture_path: &Path) {
