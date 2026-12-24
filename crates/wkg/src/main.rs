@@ -298,8 +298,7 @@ pub struct PublishArgs {
     skip_semver_check: bool,
 
     /// Skip publishing any package whose `(name, version)` already exists on
-    /// the target registry. A successful `get_release` probe short-circuits the
-    /// publish; probe failures fall through to a normal publish attempt.
+    /// the target registry, even when semver compatibility checks are disabled.
     #[arg(long)]
     skip_dupes: bool,
 
@@ -353,7 +352,11 @@ impl PublishArgs {
                         // will terminate
                         let res = client
                             .client()?
-                            .publish_release_data(source, publish_opts.clone())
+                            .publish_release_data_with_duplicate_check(
+                                source,
+                                publish_opts.clone(),
+                                self.skip_dupes,
+                            )
                             .await;
                         self.handle_publish_result(res).context(spec.clone())?;
                     }
@@ -394,9 +397,17 @@ impl PublishArgs {
             (path.clone(), None)
         };
 
+        let data = tokio::fs::OpenOptions::new()
+            .read(true)
+            .open(&publish_path)
+            .await?;
         let res = client
             .client()?
-            .publish_release_file(&publish_path, publish_opts)
+            .publish_release_data_with_duplicate_check(
+                Box::pin(data),
+                publish_opts,
+                self.skip_dupes,
+            )
             .await;
         self.handle_publish_result(res)?;
 
