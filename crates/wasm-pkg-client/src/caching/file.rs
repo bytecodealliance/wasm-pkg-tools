@@ -1,5 +1,6 @@
 //! A `Cache` implementation for a filesystem
 
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -85,8 +86,10 @@ impl From<ReleaseInfoOwned> for Release {
     }
 }
 
-/// Hashes the file at `path`, returning `None` if it does not exist.
-async fn file_digest(path: &Path) -> std::io::Result<Option<ContentDigest>> {
+/// Opens the file at `path` and hashes its contents, returning `None` if it
+/// does not exist. The returned handle is rewound to the start, so the
+/// content served from it is exactly the content that was hashed.
+async fn open_and_digest(path: &Path) -> std::io::Result<Option<(std::fs::File, ContentDigest)>> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let mut file = match std::fs::File::open(path) {
@@ -96,7 +99,8 @@ async fn file_digest(path: &Path) -> std::io::Result<Option<ContentDigest>> {
         };
         let mut hasher = IoWrapper(Sha256::new());
         std::io::copy(&mut file, &mut hasher)?;
-        Ok(Some(hasher.0.into()))
+        file.seek(SeekFrom::Start(0))?;
+        Ok(Some((file, hasher.0.into())))
     })
     .await
     .map_err(std::io::Error::other)?
@@ -108,9 +112,16 @@ impl Cache for FileCache {
         // Write to a temporary file and move it into place only once the
         // content is complete and matches its digest, so an interrupted or
         // corrupt download never appears under the digest's name.
-        let (file, temp_path) = tempfile::NamedTempFile::new_in(&self.root)
-            .map_err(|e| Error::CacheError(anyhow::anyhow!("Unable to create file for cache {e}")))?
-            .into_parts();
+        let root = self.root.clone();
+        let (file, temp_path) =
+            tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(root))
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|res| res)
+                .map_err(|e| {
+                    Error::CacheError(anyhow::anyhow!("Unable to create file for cache {e}"))
+                })?
+                .into_parts();
         let mut file = tokio::fs::File::from_std(file);
         let mut buf = StreamReader::new(
             digest
@@ -128,37 +139,31 @@ impl Cache for FileCache {
             .await
             .map_err(|e| Error::CacheError(e.into()))?;
         drop(file);
-        temp_path.persist(&path).map_err(|e| {
-            Error::CacheError(anyhow::anyhow!(
-                "Unable to move data into cache: {}",
-                e.error
-            ))
-        })
+        tokio::task::spawn_blocking(move || temp_path.persist(&path).map_err(|e| e.error))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|res| res)
+            .map_err(|e| Error::CacheError(anyhow::anyhow!("Unable to move data into cache: {e}")))
     }
 
     async fn get_data(&self, digest: &ContentDigest) -> Result<Option<ContentStream>, Error> {
         let path = self.root.join(digest.to_string());
         // Entries written by older versions may be truncated, so verify the
         // content before trusting it and treat a mismatch as a cache miss.
-        match file_digest(&path)
+        // The corrupt entry is left in place rather than removed: another
+        // process may have just replaced it with good content, and the next
+        // `put_data` atomically overwrites it anyway.
+        let file = match open_and_digest(&path)
             .await
             .map_err(|e| Error::CacheError(e.into()))?
         {
             None => return Ok(None),
-            Some(got) if &got == digest => {}
-            Some(got) => {
-                tracing::warn!(path = %path.display(), expected = %digest, %got, "removing corrupt cache entry");
-                match tokio::fs::remove_file(&path).await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(Error::CacheError(e.into())),
-                }
+            Some((file, got)) if &got == digest => tokio::fs::File::from_std(file),
+            Some((_, got)) => {
+                tracing::warn!(path = %path.display(), expected = %digest, %got, "ignoring corrupt cache entry");
                 return Ok(None);
             }
-        }
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| Error::CacheError(e.into()))?;
+        };
 
         Ok(Some(
             ReaderStream::new(file).map_err(Error::IoError).boxed(),
@@ -289,7 +294,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corrupt_entry_is_a_miss_and_removed() {
+    async fn corrupt_entry_is_a_miss_and_replaced() {
         let temp = tempfile::tempdir().unwrap();
         let cache = FileCache::new(temp.path()).await.unwrap();
         let digest = digest_of(b"complete");
@@ -299,7 +304,6 @@ mod tests {
             .unwrap();
 
         assert!(cached(&cache, &digest).await.is_none());
-        assert!(entries(&cache).await.is_empty());
 
         cache
             .put_data(
@@ -309,5 +313,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cached(&cache, &digest).await.unwrap(), &b"complete"[..]);
+        assert_eq!(entries(&cache).await, [digest.to_string()]);
     }
 }
