@@ -3,10 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use digest_io::IoWrapper;
 use etcetera::BaseStrategy;
 use futures_util::{StreamExt, TryStreamExt};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 use wasm_pkg_common::{
     Error,
@@ -86,20 +87,19 @@ impl From<ReleaseInfoOwned> for Release {
 
 /// Hashes the file at `path`, returning `None` if it does not exist.
 async fn file_digest(path: &Path) -> std::io::Result<Option<ContentDigest>> {
-    let mut file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0; 64 * 1024];
-    loop {
-        let read = file.read(&mut buf).await?;
-        if read == 0 {
-            return Ok(Some(hasher.into()));
-        }
-        hasher.update(&buf[..read]);
-    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut hasher = IoWrapper(Sha256::new());
+        std::io::copy(&mut file, &mut hasher)?;
+        Ok(Some(hasher.0.into()))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 impl Cache for FileCache {
@@ -140,10 +140,13 @@ impl Cache for FileCache {
         let path = self.root.join(digest.to_string());
         // Entries written by older versions may be truncated, so verify the
         // content before trusting it and treat a mismatch as a cache miss.
-        match file_digest(&path).await {
-            Ok(None) => return Ok(None),
-            Ok(Some(got)) if &got == digest => {}
-            Ok(Some(got)) => {
+        match file_digest(&path)
+            .await
+            .map_err(|e| Error::CacheError(e.into()))?
+        {
+            None => return Ok(None),
+            Some(got) if &got == digest => {}
+            Some(got) => {
                 tracing::warn!(path = %path.display(), expected = %digest, %got, "removing corrupt cache entry");
                 match tokio::fs::remove_file(&path).await {
                     Ok(()) => {}
@@ -152,7 +155,6 @@ impl Cache for FileCache {
                 }
                 return Ok(None);
             }
-            Err(e) => return Err(Error::CacheError(e.into())),
         }
         let file = tokio::fs::File::open(path)
             .await
