@@ -322,3 +322,72 @@ pub async fn check() {
         .unwrap();
     assert!(!check_diff.success());
 }
+
+#[tokio::test]
+async fn skip_dupes_preserves_existing_release_without_semver_checks() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = root.path().join("registry");
+    let fixture = common::Fixture {
+        fixture_path: root.path().to_owned(),
+        temp_dir: root,
+    };
+    let config = wasm_pkg_client::Config::from_toml(&format!(
+        "default_registry = 'local'\n[registry.local]\ntype = 'local'\n[registry.local.local]\nroot = '{}'",
+        registry.display()
+    )).unwrap();
+
+    let wit = fixture.fixture_path.join("wit");
+    std::fs::create_dir(&wit).unwrap();
+    let publish = |version: &'static str, ty: &'static str| {
+        let fixture = &fixture;
+        let config = &config;
+        let wit = &wit;
+        async move {
+            std::fs::write(
+                wit.join("pkg.wit"),
+                format!("package demo:pkg@{version}; world api {{ export read: func() -> {ty}; }}"),
+            )
+            .unwrap();
+            let mut build = fixture.command_with_config(config).await;
+            let output = build
+                .args(["wit", "build", "-o", "package.wasm"])
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let out = fixture
+                .command_with_config(config)
+                .await
+                .args([
+                    "publish",
+                    "--skip-dupes",
+                    "--skip-semver-check",
+                    "package.wasm",
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+
+    publish("1.0.0", "u32").await;
+    let old = registry.join("demo/pkg/1.0.0.wasm");
+    let original = std::fs::read(&old).unwrap();
+    publish("1.0.0", "string").await;
+    assert_eq!(
+        std::fs::read(&old).unwrap(),
+        original,
+        "duplicate overwrote the published package"
+    );
+    publish("1.0.1", "string").await;
+    assert!(registry.join("demo/pkg/1.0.1.wasm").is_file());
+}

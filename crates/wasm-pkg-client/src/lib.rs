@@ -169,9 +169,20 @@ impl Client {
         data: PublishingSource,
         additional_options: PublishOpts,
     ) -> Result<(PackageRef, Version), Error> {
+        self.publish_release_data_with_duplicate_check(data, additional_options, false)
+            .await
+    }
+
+    /// Publishes the given reader as a package release, with an optional duplicate
+    /// version check independent of semver compatibility verification.
+    pub async fn publish_release_data_with_duplicate_check(
+        &self,
+        data: PublishingSource,
+        additional_options: PublishOpts,
+        reject_duplicates: bool,
+    ) -> Result<(PackageRef, Version), Error> {
         // handle opts
         let registry = additional_options.registry;
-        let semver_check: bool = additional_options.skip_semver_check;
         let pkg_authority = additional_options.package;
 
         // construct verifiable publishing source
@@ -185,7 +196,15 @@ impl Client {
         let source = self.resolve_source(&package, registry).await?;
 
         // execute pre-flight checks
-        if !semver_check {
+        if additional_options.skip_semver_check && reject_duplicates {
+            match source.list_all_versions(&package).await {
+                Ok(versions) if versions.iter().any(|v| v.version == version) => {
+                    return Err(Error::VersionAlreadyExists(package, version));
+                }
+                Ok(_) | Err(Error::PackageNotFound) => {}
+                Err(err) => return Err(err),
+            }
+        } else if !additional_options.skip_semver_check {
             // fetch nearest neighbors of interest, sorted in descending order
             let mut neighbors: [Option<VersionInfo>; 2] = [None, None];
             for version_info in
