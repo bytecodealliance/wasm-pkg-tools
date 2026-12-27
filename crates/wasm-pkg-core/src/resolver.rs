@@ -341,6 +341,37 @@ impl DecodedDependency<'_> {
             _ => bail!("dependency is not a WebAssembly component"),
         }
     }
+
+    // Keeps only the dependency's own package from a compiled component: wit-component also
+    // decodes the component's world (into a synthesized `root:component`) and what it imports.
+    fn into_exported_package(self) -> Result<Self> {
+        let Self::Wasm {
+            resolution,
+            decoded: DecodedWasm::Component(resolve, _),
+        } = self
+        else {
+            return Ok(self);
+        };
+        let name = resolution.name();
+        let (package, _) = resolve
+            .packages
+            .iter()
+            .find(|(_, package)| {
+                package.name.namespace == name.namespace().as_ref()
+                    && package.name.name == name.name().as_ref()
+            })
+            .with_context(|| {
+                format!("component dependency `{name}` has no package named `{name}`")
+            })?;
+        let bytes = wit_component::encode(&resolve, package, false)
+            .with_context(|| format!("failed to encode package of dependency `{name}`"))?;
+        let decoded = wit_component::decode(&bytes)
+            .with_context(|| format!("failed to decode package of dependency `{name}`"))?;
+        Ok(Self::Wasm {
+            resolution,
+            decoded,
+        })
+    }
 }
 
 /// Used to resolve dependencies for a WIT package.
@@ -687,13 +718,14 @@ impl DerefMut for DependencyResolutionMap {
 impl DependencyResolutionMap {
     /// Fetch all dependencies and ensure there are no circular dependencies. Returns the decoded
     /// dependencies (sorted topologically), ready to use for output or adding to a [`Resolve`].
+    /// A dependency that is a compiled component comes back as the WIT package it exports.
     pub async fn decode_dependencies(
         &self,
     ) -> Result<IndexMap<PackageName, DecodedDependency<'_>>> {
         // Start by decoding all of the dependencies
         let mut deps = IndexMap::new();
         for (name, resolution) in self.0.iter() {
-            let decoded = resolution.decode().await?;
+            let decoded = resolution.decode().await?.into_exported_package()?;
             if let Some(prev) = deps.insert(decoded.package_name().clone(), decoded) {
                 anyhow::bail!(
                     "duplicate definitions of package `{prev}` found while decoding dependency `{name}`",

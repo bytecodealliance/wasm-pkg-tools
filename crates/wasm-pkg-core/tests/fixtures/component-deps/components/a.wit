@@ -1,0 +1,22 @@
+// Carries its own partial copy of `example:shared`, as components do with WASI
+package example:a@0.1.0;
+
+interface api {
+    use example:shared/types@0.1.0.{name};
+    hello: func(n: name) -> string;
+}
+
+world a {
+    import example:shared/log@0.1.0;
+    export api;
+}
+
+package example:shared@0.1.0 {
+    interface types {
+        type name = string;
+    }
+
+    interface log {
+        log: func(msg: string);
+    }
+}
