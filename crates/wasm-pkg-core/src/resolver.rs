@@ -239,7 +239,7 @@ impl DependencyResolution {
             }
         };
 
-        if &bytes[0..4] != b"\0asm" {
+        if !bytes.starts_with(b"\0asm") {
             let package = UnresolvedPackageGroup::parse(
                 // This is fake, but it's needed for the parser to work.
                 self.name().to_string(),
@@ -1034,6 +1034,20 @@ mod tests {
         paths.sort();
         paths.dedup();
         paths
+    }
+
+    #[tokio::test]
+    async fn decode_short_dependency() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dep.wit");
+        for content in ["", "abc"] {
+            std::fs::write(&path, content).unwrap();
+            let resolution = DependencyResolution::Local(LocalResolution {
+                name: "test:dep".parse().unwrap(),
+                path: path.clone(),
+            });
+            assert!(resolution.decode().await.is_err(), "decoded {content:?}");
+        }
     }
 
     #[test]
