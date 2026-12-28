@@ -271,13 +271,68 @@ async fn fetch_from_member_subdirectory_uses_member_context() {
 }
 
 #[tokio::test]
-pub async fn check() {
-    // Use an explicit config that maps `wasi` to `wasi.dev`.
+async fn update_refreshes_lock_without_touching_deps() {
+    let config = wasi_dev_config();
+    let fixture = common::load_fixture("wasi-http").await;
+
+    let status = fixture
+        .command_with_config(&config)
+        .await
+        .arg("update")
+        .status()
+        .await
+        .expect("spawn wkg update");
+    assert!(status.success(), "`wkg update` should succeed");
+    assert!(
+        fixture.fixture_path.join("wkg.lock").exists(),
+        "`wkg update` should create wkg.lock"
+    );
+    assert!(
+        !fixture.fixture_path.join("wit/deps").exists(),
+        "`wkg update` without --overwrite should leave vendored deps untouched"
+    );
+}
+
+#[tokio::test]
+async fn update_overwrite_revendors_deps() {
+    let config = wasi_dev_config();
+    let fixture = common::load_fixture("wasi-http").await;
+
+    let status = fixture
+        .command_with_config(&config)
+        .await
+        .args(["update", "--overwrite"])
+        .status()
+        .await
+        .expect("spawn wkg update --overwrite");
+    assert!(status.success(), "`wkg update --overwrite` should succeed");
+    assert!(
+        fixture.fixture_path.join("wkg.lock").exists(),
+        "`wkg update --overwrite` should create wkg.lock"
+    );
+    assert!(
+        fixture
+            .fixture_path
+            .join("wit/deps/wasi-clocks-0.2.0/package.wit")
+            .exists(),
+        "`wkg update --overwrite` should re-vendor deps"
+    );
+}
+
+/// An explicit config that maps `wasi` to `wasi.dev`, so the `wasi-http` fixture's foreign
+/// dependencies can be resolved without a local registry.
+fn wasi_dev_config() -> wasm_pkg_client::Config {
     let mut config = wasm_pkg_client::Config::empty();
     config.set_namespace_registry(
         "wasi".parse().unwrap(),
         wasm_pkg_client::RegistryMapping::Registry("wasi.dev".parse().unwrap()),
     );
+    config
+}
+
+#[tokio::test]
+pub async fn check() {
+    let config = wasi_dev_config();
 
     let fixture = common::load_fixture("wasi-http").await;
     let output = fixture.temp_dir.path().join("out");

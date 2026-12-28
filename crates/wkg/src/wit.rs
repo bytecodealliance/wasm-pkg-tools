@@ -78,8 +78,9 @@ pub struct FetchArgs {
     pub common: Common,
 }
 
-/// Update the lock file with the latest dependencies. This will update all dependencies and
-/// generate a new lock file.
+/// Update the lock file with the latest dependencies. This will re-resolve every dependency,
+/// ignoring any versions already pinned in `wkg.lock`, and write a new lock file. Pass
+/// `--overwrite` to also replace the vendored dependencies in the `deps` directory.
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
     /// The directory containing the WIT files to update dependencies for.
@@ -87,9 +88,15 @@ pub struct UpdateArgs {
     pub dir: PathBuf,
 
     /// The desired output type of the dependencies. Valid options are "wit" or "wasm" (wasm is the
-    /// WIT package binary format).
+    /// WIT package binary format). Only used together with `--overwrite`.
     #[clap(short = 't', long = "type")]
     pub output_type: Option<OutputType>,
+
+    /// Overwrite the existing dependencies in the `deps` directory (inside `--wit-dir`) with the
+    /// freshly resolved dependencies. Without this flag only the lock file is updated and the
+    /// vendored dependencies are left untouched.
+    #[clap(long)]
+    pub overwrite: bool,
 
     #[clap(flatten)]
     pub common: Common,
@@ -341,19 +348,56 @@ impl UpdateArgs {
         let client = self.common.get_client().await?;
         let manifest = Manifest::load().await?;
         let mut lock_file = LockFile::load(false).await?;
-        // Clear the lock file since we're updating it
+
+        // Ignore any versions currently pinned in the lock file so the resolver
+        // picks the latest release matching each requirement.
         lock_file.packages.clear();
-        wit::fetch_dependencies(
-            &manifest,
-            self.dir,
-            &mut lock_file,
-            client,
-            self.output_type.unwrap_or_default(),
-        )
-        .await?;
-        // Now write out the lock file since everything else succeeded
+
+        // Resolve the worlds declared in the wit directory, but leave the paired
+        // `deps` directory alone until we know resolution succeeded.
+        let dependencies =
+            wit::resolve_dependencies(&manifest, &self.dir, Some(&lock_file), client)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to resolve dependencies for `{}`",
+                        self.dir.display()
+                    )
+                })?;
+
+        lock_file.update_dependencies(&dependencies);
+
+        if self.overwrite {
+            // Re-vendor `deps` with the freshly resolved dependencies, replacing
+            // whatever is already on disk. Without `--overwrite` the existing
+            // vendored dependencies are left untouched.
+            wit::populate_dependencies(
+                &self.dir,
+                &dependencies,
+                self.output_type.unwrap_or_default(),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to populate dependencies for `{}`",
+                    self.dir.display()
+                )
+            })?;
+        }
+
+        // Only persist the lock file once resolution (and any re-vendoring) succeeded.
         lock_file.write().await?;
-        todo!()
+
+        if self.overwrite {
+            eprintln!(
+                "Updated {LOCK_FILE_NAME} and re-vendored {}",
+                self.dir.join(WIT_DEPS_DIR).display()
+            );
+        } else {
+            eprintln!("Updated {LOCK_FILE_NAME}");
+        }
+
+        Ok(())
     }
 }
 

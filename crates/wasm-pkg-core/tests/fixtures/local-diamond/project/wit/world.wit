@@ -1,0 +1,7 @@
+package diamond:component;
+
+// `a` and `b` both depend on `c`, which must resolve to a single shared node.
+world component {
+    import diamond:a/a@0.1.0;
+    import diamond:b/b@0.1.0;
+}

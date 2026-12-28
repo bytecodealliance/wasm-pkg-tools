@@ -1,0 +1,6 @@
+package my:component;
+
+// Asks for a version the versionless local package cannot provide.
+world component {
+    import my:plain/foo@0.1.0;
+}

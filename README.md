@@ -93,6 +93,13 @@ Update pinned versions in `wkg.lock`:
 wkg update
 ```
 
+By default `wkg update` only rewrites `wkg.lock`. Pass `--overwrite` to also re-vendor the
+`deps` directory with the freshly resolved dependencies:
+
+```sh
+wkg update --overwrite
+```
+
 Build a WIT package into a component:
 
 ```sh

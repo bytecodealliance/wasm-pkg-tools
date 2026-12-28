@@ -1,0 +1,6 @@
+package my:component;
+
+// Imports the versionless package, which only a versionless local package can satisfy.
+world component {
+    import my:plain/foo;
+}
