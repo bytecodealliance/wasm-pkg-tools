@@ -63,7 +63,7 @@ async fn test_nested_local(#[values(OutputType::Wasm, OutputType::Wit)] output: 
         .await
         .expect("Should be able to create a new lock file");
     let mut manifest = Manifest::default();
-    let overrides = manifest.overrides.get_or_insert(HashMap::default());
+    let overrides = manifest.overrides.get_or_insert_with(HashMap::default);
     overrides.insert(
         "my:local".to_string(),
         Override {

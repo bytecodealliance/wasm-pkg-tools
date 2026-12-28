@@ -51,7 +51,7 @@ impl FromStr for OutputType {
         match lower_trim.as_str() {
             "wit" => Ok(Self::Wit),
             "wasm" => Ok(Self::Wasm),
-            _ => Err(anyhow::anyhow!("Invalid output type: {}", s)),
+            _ => Err(anyhow::anyhow!("Invalid output type: {s}")),
         }
     }
 }
