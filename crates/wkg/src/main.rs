@@ -385,7 +385,7 @@ impl PublishArgs {
                 ))
                 .with_context(|| {
                     format!(
-                        "Run `wkg wit build {}` before attempting to publish",
+                        "Run `wkg build {}` before attempting to publish",
                         path.display()
                     )
                 });
