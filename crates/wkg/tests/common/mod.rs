@@ -40,7 +40,7 @@ pub(crate) async fn start_registry() -> (Config, Registry, ContainerAsync<Generi
         .await
         .expect("Failed to start test container");
 
-    let registry: Registry = format!("localhost:{}", port).parse().unwrap();
+    let registry: Registry = format!("localhost:{port}").parse().unwrap();
     let mut config = Config::empty();
     // Make sure we add wasi. The default fallbacks don't get written to disk, which we use in
     // tests, so we just start with an empty config and write this into it
