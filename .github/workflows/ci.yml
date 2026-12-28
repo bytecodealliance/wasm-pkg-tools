@@ -24,6 +24,8 @@ jobs:
             docker_tests_flags: "--no-default-features"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # selecting a toolchain either by action or manual `rustup` happen
       # before cache setup

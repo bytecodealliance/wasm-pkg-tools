@@ -19,7 +19,7 @@ async fn build_and_publish_with_metadata() {
     let status = fixture
         .command_with_config(&config)
         .await
-        .args(["wit", "build"])
+        .args(["build"])
         .status()
         .await
         .expect("Should be able to build wit packagee");
@@ -116,7 +116,7 @@ async fn oci_push_sets_layer_title() {
     let fixture = common::load_fixture("wasi-http").await;
     let status = fixture
         .command()
-        .args(["wit", "build"])
+        .args(["build"])
         .status()
         .await
         .expect("Should be able to build wit package");
@@ -286,7 +286,7 @@ pub async fn check() {
         .command_with_config(&config)
         .await
         .arg("get")
-        .arg("wasi:http")
+        .arg("wasi:http@0.3.3")
         .arg("--output")
         .arg(&output)
         .status()
@@ -299,7 +299,7 @@ pub async fn check() {
         .await
         .arg("get")
         .arg("--check")
-        .arg("wasi:http")
+        .arg("wasi:http@0.3.3")
         .arg("--output")
         .arg(&output)
         .status()
@@ -314,7 +314,7 @@ pub async fn check() {
         .await
         .arg("get")
         .arg("--check")
-        .arg("wasi:http")
+        .arg("wasi:http@0.3.3")
         .arg("--output")
         .arg(output)
         .status()
@@ -350,7 +350,7 @@ async fn skip_dupes_preserves_existing_release_without_semver_checks() {
             .unwrap();
             let mut build = fixture.command_with_config(config).await;
             let output = build
-                .args(["wit", "build", "-o", "package.wasm"])
+                .args(["build", "-o", "package.wasm"])
                 .output()
                 .await
                 .unwrap();
