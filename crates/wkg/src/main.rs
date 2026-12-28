@@ -168,7 +168,8 @@ impl ConfigArgs {
         let path = if let Some(path) = self.common.config {
             path
         } else {
-            Config::global_config_path().ok_or(anyhow!("global config path not available"))?
+            Config::global_config_path()
+                .ok_or_else(|| anyhow!("global config path not available"))?
         };
 
         // Check if the parent directory exists, if not create it
@@ -183,7 +184,7 @@ impl ConfigArgs {
                     if e.kind() == std::io::ErrorKind::NotFound {
                         tokio::fs::create_dir_all(parent).await?;
                     } else {
-                        anyhow::bail!("failed to check for config file directory: {}", e);
+                        anyhow::bail!("failed to check for config file directory: {e}");
                     }
                 }
             }
@@ -213,7 +214,7 @@ impl ConfigArgs {
         let mut config = match tokio::fs::read_to_string(&path).await {
             Ok(contents) => Config::from_toml(&contents)?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Config::default(),
-            Err(err) => return Err(anyhow!("error reading config file: {0}", err)),
+            Err(err) => return Err(anyhow!("error reading config file: {err}")),
         };
 
         if let Some(default) = self.default_registry {
@@ -548,8 +549,7 @@ impl GetArgs {
 
         ensure!(
             parent_dir_path.exists(),
-            "output directory {:?} does not exist; create it first or choose a different path",
-            parent_dir_path
+            "output directory {parent_dir_path:?} does not exist; create it first or choose a different path"
         );
 
         let (tmp_file, tmp_path) =

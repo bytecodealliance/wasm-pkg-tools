@@ -132,7 +132,7 @@ impl Cache for FileCache {
         package: &PackageRef,
         version: &Version,
     ) -> Result<Option<Release>, Error> {
-        let path = self.root.join(format!("{}-{}.json", package, version));
+        let path = self.root.join(format!("{package}-{version}.json"));
         let exists = tokio::fs::try_exists(&path).await.map_err(|e| {
             Error::CacheError(anyhow::anyhow!("Error checking if file exists: {e}"))
         })?;
