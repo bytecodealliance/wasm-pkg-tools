@@ -54,6 +54,18 @@ impl FileCache {
             .ok()
             .map(|strat| strat.cache_dir().join("wasm-pkg"))
     }
+
+    /// Returns the path of the blob with the given digest.
+    fn data_path(&self, digest: &ContentDigest) -> PathBuf {
+        let name = digest.to_string();
+        // On NTFS, `sha256:<hex>` names an alternate data stream of a file
+        // called `sha256`, which can be written to but not renamed onto.
+        if cfg!(windows) {
+            self.root.join(name.replace(':', "-"))
+        } else {
+            self.root.join(name)
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -108,7 +120,7 @@ async fn open_and_digest(path: &Path) -> std::io::Result<Option<(std::fs::File, 
 
 impl Cache for FileCache {
     async fn put_data(&self, digest: ContentDigest, data: ContentStream) -> Result<(), Error> {
-        let path = self.root.join(digest.to_string());
+        let path = self.data_path(&digest);
         // Write to a temporary file and move it into place only once the
         // content is complete and matches its digest, so an interrupted or
         // corrupt download never appears under the digest's name.
@@ -147,7 +159,7 @@ impl Cache for FileCache {
     }
 
     async fn get_data(&self, digest: &ContentDigest) -> Result<Option<ContentStream>, Error> {
-        let path = self.root.join(digest.to_string());
+        let path = self.data_path(digest);
         // Entries written by older versions may be truncated, so verify the
         // content before trusting it and treat a mismatch as a cache miss.
         // The corrupt entry is left in place rather than removed: another
@@ -227,13 +239,13 @@ mod tests {
         Some(data.try_collect().await.unwrap())
     }
 
-    async fn entries(cache: &FileCache) -> Vec<String> {
+    async fn entries(cache: &FileCache) -> Vec<PathBuf> {
         let mut dir = tokio::fs::read_dir(&cache.root).await.unwrap();
-        let mut names = Vec::new();
+        let mut paths = Vec::new();
         while let Some(entry) = dir.next_entry().await.unwrap() {
-            names.push(entry.file_name().to_string_lossy().into_owned());
+            paths.push(entry.path());
         }
-        names
+        paths
     }
 
     #[tokio::test]
@@ -251,7 +263,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(cached(&cache, &digest).await.unwrap(), &b"complete"[..]);
-        assert_eq!(entries(&cache).await, [digest.to_string()]);
+        assert_eq!(entries(&cache).await, [cache.data_path(&digest)]);
     }
 
     #[tokio::test]
@@ -299,7 +311,7 @@ mod tests {
         let cache = FileCache::new(temp.path()).await.unwrap();
         let digest = digest_of(b"complete");
         // What an interrupted write by an older version leaves behind.
-        tokio::fs::write(temp.path().join(digest.to_string()), b"compl")
+        tokio::fs::write(cache.data_path(&digest), b"compl")
             .await
             .unwrap();
 
@@ -313,6 +325,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cached(&cache, &digest).await.unwrap(), &b"complete"[..]);
-        assert_eq!(entries(&cache).await, [digest.to_string()]);
+        assert_eq!(entries(&cache).await, [cache.data_path(&digest)]);
     }
 }
