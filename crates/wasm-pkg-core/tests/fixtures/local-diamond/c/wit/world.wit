@@ -1,7 +1,0 @@
-package diamond:c@0.1.0;
-
-interface c {
-    record shared {
-        label: string,
-    }
-}

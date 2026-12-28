@@ -349,6 +349,10 @@ impl UpdateArgs {
         let manifest = Manifest::load().await?;
         let mut lock_file = LockFile::load(false).await?;
 
+        // Snapshot the existing pins so we can tell whether updating actually moved
+        // anything. If it did, any dependencies already vendored in `deps` are now stale.
+        let previous_lock = (lock_file.version, lock_file.packages.clone());
+
         // Ignore any versions currently pinned in the lock file so the resolver
         // picks the latest release matching each requirement.
         lock_file.packages.clear();
@@ -366,6 +370,7 @@ impl UpdateArgs {
                 })?;
 
         lock_file.update_dependencies(&dependencies);
+        let lock_changed = lock_file != previous_lock;
 
         if self.overwrite {
             // Re-vendor `deps` with the freshly resolved dependencies, replacing
@@ -388,13 +393,24 @@ impl UpdateArgs {
         // Only persist the lock file once resolution (and any re-vendoring) succeeded.
         lock_file.write().await?;
 
+        let deps_dir = self.dir.join(WIT_DEPS_DIR);
         if self.overwrite {
             eprintln!(
                 "Updated {LOCK_FILE_NAME} and re-vendored {}",
-                self.dir.join(WIT_DEPS_DIR).display()
+                deps_dir.display()
             );
         } else {
             eprintln!("Updated {LOCK_FILE_NAME}");
+            // Without `--overwrite` the vendored dependencies keep whatever versions they were
+            // fetched at. Warn rather than silently leaving `deps` disagreeing with the lock.
+            if lock_changed && tokio::fs::try_exists(&deps_dir).await.unwrap_or(false) {
+                crate::warnln!(
+                    "{LOCK_FILE_NAME} changed but {} was left untouched, so the vendored \
+                     dependencies no longer match the lock file",
+                    deps_dir.display(),
+                );
+                crate::helpln!("re-run with `--overwrite` to re-vendor the dependencies");
+            }
         }
 
         Ok(())

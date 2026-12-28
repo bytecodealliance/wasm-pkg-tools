@@ -274,6 +274,20 @@ async fn fetch_from_member_subdirectory_uses_member_context() {
 async fn update_refreshes_lock_without_touching_deps() {
     let config = wasi_dev_config();
     let fixture = common::load_fixture("wasi-http").await;
+    let deps_dir = fixture.fixture_path.join("wit").join("deps");
+
+    // Vendor deps first so the assertion below covers "left untouched" and not merely
+    // "never created".
+    let status = fixture
+        .command_with_config(&config)
+        .await
+        .arg("fetch")
+        .status()
+        .await
+        .expect("spawn wkg fetch");
+    assert!(status.success(), "`wkg fetch` should succeed");
+    let before = dir_snapshot(&deps_dir);
+    assert!(!before.is_empty(), "fetch should have vendored deps");
 
     let status = fixture
         .command_with_config(&config)
@@ -287,10 +301,38 @@ async fn update_refreshes_lock_without_touching_deps() {
         fixture.fixture_path.join("wkg.lock").exists(),
         "`wkg update` should create wkg.lock"
     );
-    assert!(
-        !fixture.fixture_path.join("wit/deps").exists(),
-        "`wkg update` without --overwrite should leave vendored deps untouched"
+    assert_eq!(
+        before,
+        dir_snapshot(&deps_dir),
+        "`wkg update` without --overwrite should leave vendored deps byte-identical"
     );
+}
+
+/// Maps every file under `dir` to its contents, for comparing a directory before and after.
+fn dir_snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    fn walk(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+        acc: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, root, acc);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                acc.insert(
+                    path.strip_prefix(root).unwrap_or(&path).to_path_buf(),
+                    bytes,
+                );
+            }
+        }
+    }
+    let mut acc = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut acc);
+    acc
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ use wasm_pkg_client::{
 use wasm_pkg_core::{
     lock::LockFile,
     manifest::{Manifest, Override},
+    resolver::DependencyResolutionMap,
     wit::{self, OutputType},
 };
 use wit_component::StringEncoding;
@@ -224,6 +225,45 @@ async fn test_inline_packages(#[values(OutputType::Wasm, OutputType::Wit)] outpu
 }
 
 // Builds a compiled component, not a WIT package, with a dummy core module
+/// Populating deps clears the `deps` directory outright, so every fallible step has to run
+/// before that happens. Otherwise a failure (an unresolvable world, a bad fetch) leaves the
+/// caller with no dependencies at all instead of the ones they already had.
+#[tokio::test]
+async fn populate_dependencies_preserves_deps_on_failure() {
+    let temp = tempfile::tempdir().expect("Should be able to create tempdir");
+    let wit_dir = temp.path().join("wit");
+    tokio::fs::create_dir_all(&wit_dir).await.unwrap();
+    // Imports a foreign package that the empty resolution map below cannot satisfy, so
+    // generating the resolve fails.
+    tokio::fs::write(
+        wit_dir.join("world.wit"),
+        "package test:root@0.1.0;\n\nworld root {\n  import wasi:clocks/monotonic-clock@0.2.0;\n}\n",
+    )
+    .await
+    .unwrap();
+
+    // Stands in for dependencies vendored by an earlier successful run
+    let vendored = wit_dir.join(wit::WIT_DEPS_DIR).join("already-vendored");
+    tokio::fs::create_dir_all(&vendored).await.unwrap();
+    let sentinel = vendored.join("package.wit");
+    tokio::fs::write(&sentinel, "package already:vendored@0.1.0;\n")
+        .await
+        .unwrap();
+
+    let err = wit::populate_dependencies(
+        &wit_dir,
+        &DependencyResolutionMap::default(),
+        OutputType::Wit,
+    )
+    .await
+    .expect_err("populate should fail on an unsatisfied foreign dependency");
+
+    assert!(
+        tokio::fs::try_exists(&sentinel).await.unwrap_or(false),
+        "previously vendored deps should survive a failed populate_dependencies, got: {err:#}",
+    );
+}
+
 fn component(wit: &Path) -> Vec<u8> {
     let mut resolve = Resolve::default();
     let pkg = resolve.push_file(wit).unwrap();

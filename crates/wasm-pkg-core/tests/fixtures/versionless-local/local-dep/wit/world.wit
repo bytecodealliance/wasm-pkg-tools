@@ -1,5 +1,0 @@
-package my:plain;
-
-interface foo {
-    foo: func() -> string;
-}

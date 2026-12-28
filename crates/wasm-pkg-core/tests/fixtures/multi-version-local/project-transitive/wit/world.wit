@@ -1,5 +1,0 @@
-package my:component;
-
-world component {
-    import my:mid/mid@0.1.0;
-}
