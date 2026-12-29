@@ -78,9 +78,8 @@ pub struct FetchArgs {
     pub common: Common,
 }
 
-/// Update dependencies to the latest versions allowed by the WIT files and `wkg.toml`. This
-/// behaves like `fetch`, except that it ignores the versions already pinned in `wkg.lock`: the
-/// `deps` directory is re-populated and the lock file rewritten with whatever it resolves to.
+/// Update dependencies to the latest versions allowed by the WIT files and `wkg.toml`.
+/// The `deps` directory is re-populated and the lock file is rewritten.
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
     /// The directory containing the WIT files to update dependencies for.
@@ -156,22 +155,16 @@ pub async fn temp_wit_file(package: &PackageRef, bytes: &[u8]) -> anyhow::Result
     Ok(tmp_handle)
 }
 
-/// Whether the pins already in `wkg.lock` constrain resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolveMode {
-    /// Honour the versions already pinned in the lock file (`wkg fetch`).
+    // Honour the versions already pinned
     Locked,
-    /// Ignore existing pins and take the latest release matching each requirement
-    /// (`wkg update`).
-    Latest,
+    // Ignore existing pins and take the latest release matching each requirement
+    Breaking,
 }
 
-/// Which directories to operate on, and which manifest and lock file apply to them.
-///
-/// `wkg fetch` and `wkg update` do the same discovery, so they share this.
 struct WorkspaceContext {
     cwd: PathBuf,
-    /// `Some` when the invocation is rooted at a workspace root manifest.
     root: Option<WorkspaceRootConfig>,
     manifest_path: Option<PathBuf>,
     dirs: Vec<PathBuf>,
@@ -179,8 +172,6 @@ struct WorkspaceContext {
 }
 
 impl WorkspaceContext {
-    /// Discover the workspace root (if any) and the WIT directories to operate on. An explicit
-    /// `dir` always wins; otherwise the workspace members are used, falling back to `wit`.
     async fn load(dir: Option<PathBuf>) -> anyhow::Result<Self> {
         let cwd = std::env::current_dir()?;
         let mut root = Manifest::load_root_workspace(&cwd)?;
@@ -227,8 +218,6 @@ impl WorkspaceContext {
         })
     }
 
-    /// Resolve dependencies and write them out, routing through the workspace-aware path when
-    /// the invocation is rooted at a workspace root.
     async fn run(
         &self,
         common: &Common,
@@ -264,7 +253,7 @@ impl WorkspaceContext {
 
         // Drop existing pins before the verifier builds the members, so that member builds and
         // the merged resolution below agree on the same freshly resolved versions.
-        if mode == ResolveMode::Latest {
+        if mode == ResolveMode::Breaking {
             lock_file.packages.clear();
         }
 
@@ -337,7 +326,7 @@ impl WorkspaceContext {
 
         // Dropping the pins makes the resolver pick the latest release matching each
         // requirement instead of reusing what the lock file already recorded.
-        if mode == ResolveMode::Latest {
+        if mode == ResolveMode::Breaking {
             lock_file.packages.clear();
         }
 
@@ -412,7 +401,7 @@ impl UpdateArgs {
         ctx.run(
             &self.common,
             self.output_type.unwrap_or_default(),
-            ResolveMode::Latest,
+            ResolveMode::Breaking,
         )
         .await
     }

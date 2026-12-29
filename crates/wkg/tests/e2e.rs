@@ -387,8 +387,7 @@ async fn update_revendors_deps_and_lock() {
     assert!(vendored.exists(), "deps should still be vendored");
 }
 
-/// An explicit config that maps `wasi` to `wasi.dev`, so the `wasi-http` fixture's foreign
-/// dependencies can be resolved without a local registry.
+// explicit map of `wasi` to `wasi.dev`
 fn wasi_dev_config() -> wasm_pkg_client::Config {
     let mut config = wasm_pkg_client::Config::empty();
     config.set_namespace_registry(

@@ -224,10 +224,6 @@ async fn test_inline_packages(#[values(OutputType::Wasm, OutputType::Wit)] outpu
     );
 }
 
-// Builds a compiled component, not a WIT package, with a dummy core module
-/// Populating deps clears the `deps` directory outright, so every fallible step has to run
-/// before that happens. Otherwise a failure (an unresolvable world, a bad fetch) leaves the
-/// caller with no dependencies at all instead of the ones they already had.
 #[tokio::test]
 async fn populate_dependencies_preserves_deps_on_failure() {
     let temp = tempfile::tempdir().expect("Should be able to create tempdir");
@@ -264,6 +260,7 @@ async fn populate_dependencies_preserves_deps_on_failure() {
     );
 }
 
+// Builds a compiled component, not a WIT package, with a dummy core module
 fn component(wit: &Path) -> Vec<u8> {
     let mut resolve = Resolve::default();
     let pkg = resolve.push_file(wit).unwrap();

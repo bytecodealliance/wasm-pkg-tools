@@ -105,7 +105,7 @@ pub async fn build_package(
 
     let metadata = manifest.metadata.clone().unwrap_or_default();
     let add_metadata = {
-        /// MetadataField::Set iff the given Option is Some
+        // MetadataField::Set iff the given Option is Some
         fn set<T: std::fmt::Debug + Clone>(opt: Option<T>) -> AddMetadataField<T> {
             opt.map(AddMetadataField::Set).unwrap_or_default()
         }
@@ -223,7 +223,7 @@ pub fn get_packages(
     Ok((package, packages))
 }
 
-/// The main and nested packages a group defines.
+// The main and nested packages a group defines.
 fn defined_packages(group: &wit_parser::UnresolvedPackageGroup) -> HashSet<PackageName> {
     std::iter::once(group.main.name.clone())
         .chain(group.nested.iter().map(|pkg| pkg.name.clone()))
@@ -347,12 +347,9 @@ pub async fn populate_dependencies(
 ) -> Result<()> {
     let path = path.as_ref();
 
-    // Resolve, decode and fetch everything *before* touching the existing deps directory.
-    // `prepare_deps_dir` deletes that directory outright, so any fallible work left until
-    // after it would leave the caller with no dependencies at all when it fails. Staging the
-    // work while the old `deps` is still on disk is safe because
-    // `UnresolvedPackageGroup::parse_dir` only reads `*.wit` files at the top level of `path`
-    // and skips subdirectories.
+    // Resolve, decode and fetch everything BEFORE touching the existing deps directory.
+    // `prepare_deps_dir` deletes directories outright, so any work that fails
+    // leaves the caller with no dependencies.
 
     // For wit output, generate the resolve and then output each package in the resolve that the
     // root does not define itself
@@ -389,11 +386,6 @@ async fn prepare_deps_dir(path: &Path) -> Result<PathBuf> {
     Ok(deps_path)
 }
 
-/// Read and encode the contents of every [`OutputType::Wasm`] dependency into memory.
-///
-/// This performs all of the fallible work of writing wasm deps (registry fetches, decoding and
-/// re-encoding) so that it happens *before* [`prepare_deps_dir`] clears the existing deps
-/// directory. A failure here therefore leaves the dependencies already on disk untouched.
 async fn fetch_wasm_deps(
     decoded_deps: &IndexMap<PackageName, DecodedDependency<'_>>,
 ) -> Result<HashMap<PackageName, Vec<u8>>> {
@@ -475,7 +467,6 @@ async fn write_wasm_deps(
                 resolution: DependencyResolution::Registry(_),
                 ..
             } => {
-                // Already rejected while staging in `fetch_wasm_deps`
                 anyhow::bail!("Unable to resolve dependency, this is a programmer error");
             }
             DecodedDependency::Wasm { .. } => {
@@ -589,8 +580,6 @@ pub async fn populate_dependencies_workspace(
     output: OutputType,
 ) -> Result<()> {
     let path = path.as_ref();
-    // As in `populate_dependencies`, decode and merge before clearing the deps directory so a
-    // failure leaves the existing dependencies in place.
     let deps = deps.decode_dependencies().await?;
 
     if let OutputType::Wit = output {
@@ -633,7 +622,7 @@ pub async fn populate_dependencies_workspace(
     write_wasm_deps(&deps_path, &deps, &fetched).await
 }
 
-/// Given a package name, returns a valid directory/file name for it (thanks windows!)
+// Given a package name, returns a valid directory/file name for it (thanks windows!)
 fn name_from_package_name(package_name: &PackageName) -> String {
     let package_name_str = package_name.to_string();
     package_name_str.replace([':', '@'], "-")
