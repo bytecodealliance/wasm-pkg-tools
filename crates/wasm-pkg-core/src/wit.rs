@@ -105,7 +105,7 @@ pub async fn build_package(
 
     let metadata = manifest.metadata.clone().unwrap_or_default();
     let add_metadata = {
-        /// MetadataField::Set iff the given Option is Some
+        // MetadataField::Set iff the given Option is Some
         fn set<T: std::fmt::Debug + Clone>(opt: Option<T>) -> AddMetadataField<T> {
             opt.map(AddMetadataField::Set).unwrap_or_default()
         }
@@ -223,7 +223,7 @@ pub fn get_packages(
     Ok((package, packages))
 }
 
-/// The main and nested packages a group defines.
+// The main and nested packages a group defines.
 fn defined_packages(group: &wit_parser::UnresolvedPackageGroup) -> HashSet<PackageName> {
     std::iter::once(group.main.name.clone())
         .chain(group.nested.iter().map(|pkg| pkg.name.clone()))
@@ -345,19 +345,27 @@ pub async fn populate_dependencies(
     deps: &DependencyResolutionMap,
     output: OutputType,
 ) -> Result<()> {
-    let deps_path = prepare_deps_dir(path.as_ref()).await?;
+    let path = path.as_ref();
+
+    // Resolve, decode and fetch everything BEFORE touching the existing deps directory.
+    // `prepare_deps_dir` deletes directories outright, so any work that fails
+    // leaves the caller with no dependencies.
 
     // For wit output, generate the resolve and then output each package in the resolve that the
     // root does not define itself
     if let OutputType::Wit = output {
-        let (resolve, pkg_id) = deps.generate_resolve(path.as_ref()).await?;
-        let root = wit_parser::UnresolvedPackageGroup::parse_dir(path.as_ref())
+        let (resolve, pkg_id) = deps.generate_resolve(path).await?;
+        let root = wit_parser::UnresolvedPackageGroup::parse_dir(path)
             .context("Couldn't parse package")?;
+        let deps_path = prepare_deps_dir(path).await?;
         return print_wit_from_resolve(&resolve, pkg_id, &defined_packages(&root), &deps_path)
             .await;
     }
 
-    write_wasm_deps(&deps_path, &deps.decode_dependencies().await?).await
+    let decoded = deps.decode_dependencies().await?;
+    let fetched = fetch_wasm_deps(&decoded).await?;
+    let deps_path = prepare_deps_dir(path).await?;
+    write_wasm_deps(&deps_path, &decoded, &fetched).await
 }
 
 async fn prepare_deps_dir(path: &Path) -> Result<PathBuf> {
@@ -378,22 +386,16 @@ async fn prepare_deps_dir(path: &Path) -> Result<PathBuf> {
     Ok(deps_path)
 }
 
-async fn write_wasm_deps(
-    deps_path: &Path,
+async fn fetch_wasm_deps(
     decoded_deps: &IndexMap<PackageName, DecodedDependency<'_>>,
-) -> Result<()> {
+) -> Result<HashMap<PackageName, Vec<u8>>> {
+    let mut fetched = HashMap::with_capacity(decoded_deps.len());
     for (name, dep) in decoded_deps.iter() {
-        let mut output_path = deps_path.join(name_from_package_name(name));
-
         match dep {
             DecodedDependency::Wit {
-                resolution: DependencyResolution::Local(local),
+                resolution: DependencyResolution::Local(_),
                 ..
-            } => {
-                // Local deps always need to be written to a subdirectory of deps so create that here
-                tokio::fs::create_dir_all(&output_path).await?;
-                write_local_dep(local, output_path).await?;
-            }
+            } => {}
             // This case shouldn't happen because registries only support wit packages. We can't get
             // a resolve from the unresolved group, so error out here. Ideally we could print the
             // unresolved group, but WitPrinter doesn't support that yet
@@ -410,13 +412,6 @@ async fn write_wasm_deps(
                 resolution,
                 decoded,
             } => {
-                // This is going to be written to a single file, so we don't create a directory here
-                // NOTE(thomastaylor312): This janky looking thing is to avoid chopping off the
-                // patch number from the release. Once `add_extension` is stabilized, we can use
-                // that instead
-                let mut file_name = output_path.file_name().unwrap().to_owned();
-                file_name.push(".wasm");
-                output_path.set_file_name(file_name);
                 let bytes = match resolution {
                     DependencyResolution::Local(local) => {
                         let meta = tokio::fs::metadata(&local.path).await?;
@@ -444,6 +439,47 @@ async fn write_wasm_deps(
                     }
                     wit_component::DecodedWasm::WitPackage(..) => bytes,
                 };
+                fetched.insert(name.clone(), bytes);
+            }
+        }
+    }
+    Ok(fetched)
+}
+
+async fn write_wasm_deps(
+    deps_path: &Path,
+    decoded_deps: &IndexMap<PackageName, DecodedDependency<'_>>,
+    fetched: &HashMap<PackageName, Vec<u8>>,
+) -> Result<()> {
+    for (name, dep) in decoded_deps.iter() {
+        let mut output_path = deps_path.join(name_from_package_name(name));
+
+        match dep {
+            DecodedDependency::Wit {
+                resolution: DependencyResolution::Local(local),
+                ..
+            } => {
+                // Local deps always need to be written to a subdirectory of deps so create that here
+                tokio::fs::create_dir_all(&output_path).await?;
+                write_local_dep(local, output_path).await?;
+            }
+            DecodedDependency::Wit {
+                resolution: DependencyResolution::Registry(_),
+                ..
+            } => {
+                anyhow::bail!("Unable to resolve dependency, this is a programmer error");
+            }
+            DecodedDependency::Wasm { .. } => {
+                // This is going to be written to a single file, so we don't create a directory here
+                // NOTE(thomastaylor312): This janky looking thing is to avoid chopping off the
+                // patch number from the release. Once `add_extension` is stabilized, we can use
+                // that instead
+                let mut file_name = output_path.file_name().unwrap().to_owned();
+                file_name.push(".wasm");
+                output_path.set_file_name(file_name);
+                let bytes = fetched
+                    .get(name)
+                    .with_context(|| format!("missing staged content for dependency `{name}`"))?;
                 tokio::fs::write(output_path, bytes)
                     .await
                     .context("Unable to write dependency")?;
@@ -543,7 +579,7 @@ pub async fn populate_dependencies_workspace(
     deps: &DependencyResolutionMap,
     output: OutputType,
 ) -> Result<()> {
-    let deps_path = prepare_deps_dir(path.as_ref()).await?;
+    let path = path.as_ref();
     let deps = deps.decode_dependencies().await?;
 
     if let OutputType::Wit = output {
@@ -577,13 +613,16 @@ pub async fn populate_dependencies_workspace(
                 }
             }
         }
+        let deps_path = prepare_deps_dir(path).await?;
         return print_wit_packages(&merged, &deps_path, merged.packages.iter()).await;
     }
 
-    write_wasm_deps(&deps_path, &deps).await
+    let fetched = fetch_wasm_deps(&deps).await?;
+    let deps_path = prepare_deps_dir(path).await?;
+    write_wasm_deps(&deps_path, &deps, &fetched).await
 }
 
-/// Given a package name, returns a valid directory/file name for it (thanks windows!)
+// Given a package name, returns a valid directory/file name for it (thanks windows!)
 fn name_from_package_name(package_name: &PackageName) -> String {
     let package_name_str = package_name.to_string();
     package_name_str.replace([':', '@'], "-")

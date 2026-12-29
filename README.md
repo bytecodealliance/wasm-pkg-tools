@@ -87,11 +87,15 @@ Fetch WIT dependencies for the current project (uses `wkg.toml` / `wkg.lock`):
 wkg fetch
 ```
 
-Update pinned versions in `wkg.lock`:
+Update dependencies to the latest versions your WIT files and `wkg.toml` allow, rewriting both
+the `deps` directory and `wkg.lock`:
 
 ```sh
 wkg update
 ```
+
+`update` behaves like `fetch` except that it ignores the versions already pinned in `wkg.lock`.
+Like `fetch`, it operates on every workspace member when run from a workspace root.
 
 Build a WIT package into a component:
 

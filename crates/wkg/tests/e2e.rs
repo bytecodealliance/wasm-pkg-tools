@@ -250,6 +250,85 @@ async fn fetch_workspace_packages() {
     }
 }
 
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn update_workspace_packages() {
+    use wasm_pkg_core::{
+        lock::{LOCK_FILE_NAME, LockFile},
+        manifest::WORKSPACE_OUT_DIR,
+        wit::WIT_DEPS_DIR,
+    };
+
+    let (config, registry, _container) = common::start_registry().await;
+    let mapped = map_transitive_local_namespaces(&config, &registry);
+    let _publisher = publish_transitive_local(&mapped).await;
+
+    let fixture = common::load_fixture("fetch-workspace").await;
+    let status = fixture
+        .command_with_config(&mapped)
+        .await
+        .arg("update")
+        .status()
+        .await
+        .expect("spawn wkg update");
+    assert!(
+        status.success(),
+        "`wkg update` in fetch-workspace should succeed"
+    );
+
+    // `update` must use the same workspace layout as `fetch`: one root lock file and deps
+    // aggregated under `<root>/wkg/deps`, not a per-member `wit/deps`.
+    let lock_path = fixture.fixture_path.join(LOCK_FILE_NAME);
+    assert!(
+        lock_path.exists(),
+        "`wkg update` should create a workspace wkg.lock"
+    );
+    assert!(
+        fixture
+            .fixture_path
+            .join(WORKSPACE_OUT_DIR)
+            .join(WIT_DEPS_DIR)
+            .exists(),
+        "`wkg update` should aggregate deps under <root>/wkg/deps"
+    );
+    for member in ["fetch-a", "fetch-d"] {
+        assert!(
+            !fixture
+                .fixture_path
+                .join(member)
+                .join("wit")
+                .join(WIT_DEPS_DIR)
+                .exists(),
+            "`wkg update` should not vendor into member {member}",
+        );
+    }
+
+    let lock = LockFile::load_from_path(&lock_path, true)
+        .await
+        .expect("load fetch-workspace wkg.lock");
+    let expected_version = "0.1.0".parse::<Version>().unwrap();
+    for expected_pkgs in ["example-a:foo", "example-d:foo"] {
+        let pkg = expected_pkgs.parse().unwrap();
+        let entry = lock
+            .packages
+            .iter()
+            .find(|p| p.name == pkg)
+            .unwrap_or_else(|| {
+                panic!(
+                    "wkg.lock should contain {expected_pkgs}; had: {:?}",
+                    lock.packages
+                        .iter()
+                        .map(|p| p.name.to_string())
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert!(
+            entry.versions.iter().any(|v| v.version == expected_version),
+            "{expected_pkgs} should be locked at {expected_version}; entry: {entry:?}",
+        );
+    }
+}
+
 #[tokio::test]
 async fn fetch_from_member_subdirectory_uses_member_context() {
     let fixture = common::load_fixture("fetch-workspace-member").await;
@@ -271,13 +350,56 @@ async fn fetch_from_member_subdirectory_uses_member_context() {
 }
 
 #[tokio::test]
-pub async fn check() {
-    // Use an explicit config that maps `wasi` to `wasi.dev`.
+async fn update_revendors_deps_and_lock() {
+    let config = wasi_dev_config();
+    let fixture = common::load_fixture("wasi-http").await;
+    let vendored = fixture
+        .fixture_path
+        .join("wit/deps/wasi-clocks-0.2.0/package.wit");
+
+    let status = fixture
+        .command_with_config(&config)
+        .await
+        .arg("update")
+        .status()
+        .await
+        .expect("spawn wkg update");
+    assert!(status.success(), "`wkg update` should succeed");
+    assert!(
+        fixture.fixture_path.join("wkg.lock").exists(),
+        "`wkg update` should create wkg.lock"
+    );
+    assert!(vendored.exists(), "`wkg update` should vendor deps");
+
+    // Re-running has to work over an already populated deps directory, which is the path that
+    // clears and rewrites it.
+    let status = fixture
+        .command_with_config(&config)
+        .await
+        .arg("update")
+        .status()
+        .await
+        .expect("spawn second wkg update");
+    assert!(
+        status.success(),
+        "`wkg update` should be repeatable over existing deps"
+    );
+    assert!(vendored.exists(), "deps should still be vendored");
+}
+
+// explicit map of `wasi` to `wasi.dev`
+fn wasi_dev_config() -> wasm_pkg_client::Config {
     let mut config = wasm_pkg_client::Config::empty();
     config.set_namespace_registry(
         "wasi".parse().unwrap(),
         wasm_pkg_client::RegistryMapping::Registry("wasi.dev".parse().unwrap()),
     );
+    config
+}
+
+#[tokio::test]
+pub async fn check() {
+    let config = wasi_dev_config();
 
     let fixture = common::load_fixture("wasi-http").await;
     let output = fixture.temp_dir.path().join("out");

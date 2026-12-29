@@ -78,13 +78,14 @@ pub struct FetchArgs {
     pub common: Common,
 }
 
-/// Update the lock file with the latest dependencies. This will update all dependencies and
-/// generate a new lock file.
+/// Update dependencies to the latest versions allowed by the WIT files and `wkg.toml`.
+/// The `deps` directory is re-populated and the lock file is rewritten.
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
     /// The directory containing the WIT files to update dependencies for.
-    #[clap(short = 'd', long = "wit-dir", default_value = "wit")]
-    pub dir: PathBuf,
+    /// Falls back to workspace manifest if empty.
+    #[clap(short = 'd', long = "wit-dir")]
+    pub dir: Option<PathBuf>,
 
     /// The desired output type of the dependencies. Valid options are "wit" or "wasm" (wasm is the
     /// WIT package binary format).
@@ -154,11 +155,29 @@ pub async fn temp_wit_file(package: &PackageRef, bytes: &[u8]) -> anyhow::Result
     Ok(tmp_handle)
 }
 
-impl FetchArgs {
-    pub async fn run(self) -> anyhow::Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolveMode {
+    // Honour the versions already pinned
+    Locked,
+    // Ignore existing pins and take the latest release matching each requirement
+    Breaking,
+}
+
+struct WorkspaceContext {
+    cwd: PathBuf,
+    root: Option<WorkspaceRootConfig>,
+    manifest_path: Option<PathBuf>,
+    dirs: Vec<PathBuf>,
+    manifest: Manifest,
+}
+
+impl WorkspaceContext {
+    async fn load(dir: Option<PathBuf>) -> anyhow::Result<Self> {
         let cwd = std::env::current_dir()?;
         let mut root = Manifest::load_root_workspace(&cwd)?;
         let manifest_path = find_root_manifest_for_wd(&cwd);
+        // A member manifest takes precedence over the workspace root it belongs to, so running
+        // from inside a member operates on that member alone.
         if root.as_ref().is_some_and(|root| {
             manifest_path
                 .as_deref()
@@ -168,7 +187,7 @@ impl FetchArgs {
             root = None;
         }
 
-        let dirs = if let Some(dir) = self.dir.clone() {
+        let dirs = if let Some(dir) = dir {
             vec![dir]
         } else {
             root.as_ref()
@@ -185,45 +204,64 @@ impl FetchArgs {
                 None => Manifest::default(),
             },
         };
-        let output = self.output_type.unwrap_or_default();
 
         for dir in &dirs {
             check_dir(dir).await?;
         }
 
-        match root {
-            Some(root) => {
-                self.run_workspace_fetch(&dirs, output, &manifest, root)
-                    .await
-            }
+        Ok(Self {
+            cwd,
+            root,
+            manifest_path,
+            dirs,
+            manifest,
+        })
+    }
+
+    async fn run(
+        &self,
+        common: &Common,
+        output: OutputType,
+        mode: ResolveMode,
+    ) -> anyhow::Result<()> {
+        match self.root.as_ref() {
+            Some(root) => self.run_workspace(common, output, mode, root).await,
             None => {
-                let lock_dir = manifest_path
+                let lock_dir = self
+                    .manifest_path
                     .as_deref()
                     .and_then(Path::parent)
-                    .unwrap_or(&cwd);
-                self.fetch_into_lock(&dirs, &manifest, output, lock_dir.join(LOCK_FILE_NAME))
+                    .unwrap_or(&self.cwd);
+                self.run_dirs(common, output, mode, lock_dir.join(LOCK_FILE_NAME))
                     .await
             }
         }
     }
 
-    // fetch dependneces for a given workspace root, merging dependencies trees for included packages
-    async fn run_workspace_fetch(
+    /// Resolve dependencies for a workspace root, merging the dependency trees of every member
+    /// into `<root-dir>/wkg/deps` and a single root lock file.
+    async fn run_workspace(
         &self,
-        dirs: &[PathBuf],
+        common: &Common,
         output: OutputType,
-        manifest: &Manifest,
-        root: WorkspaceRootConfig,
+        mode: ResolveMode,
+        root: &WorkspaceRootConfig,
     ) -> anyhow::Result<()> {
         // Load/create the root lock file. This is the file that will be committed back to disk
         let lock_path = root.root_dir().join(LOCK_FILE_NAME);
         let mut lock_file = load_or_create_lock(&lock_path).await?;
 
+        // Drop existing pins before the verifier builds the members, so that member builds and
+        // the merged resolution below agree on the same freshly resolved versions.
+        if mode == ResolveMode::Breaking {
+            lock_file.packages.clear();
+        }
+
         let verifier = PublishVerifier::try_new(
             root.members.as_ref(),
             "tmp_local_fetch",
-            self.common.load_config().await?,
-            self.common.load_cache().await?,
+            common.load_config().await?,
+            common.load_cache().await?,
             &mut lock_file,
             false,
         )
@@ -231,13 +269,15 @@ impl FetchArgs {
 
         // Resolve dependencies for every requested member through the publish verifier
         let mut merged = DependencyResolutionMap::default();
-        for dir in dirs {
-            let resolved =
-                wit::resolve_dependencies(manifest, dir, Some(&lock_file), verifier.client.clone())
-                    .await
-                    .with_context(|| {
-                        format!("failed to resolve dependencies for {}", dir.display())
-                    })?;
+        for dir in &self.dirs {
+            let resolved = wit::resolve_dependencies(
+                &self.manifest,
+                dir,
+                Some(&lock_file),
+                verifier.client.clone(),
+            )
+            .await
+            .with_context(|| format!("failed to resolve dependencies for {}", dir.display()))?;
             for (pkg, resolution) in resolved.as_ref() {
                 if verifier.packages.contains(pkg) {
                     continue;
@@ -247,10 +287,6 @@ impl FetchArgs {
         }
 
         lock_file.update_dependencies(&merged);
-        lock_file
-            .write()
-            .await
-            .with_context(|| format!("failed to commit lock file at {}", lock_path.display()))?;
 
         // Ensure `<root-dir>/wkg/` exists and drop the aggregated deps into `<root-dir>/wkg/deps`.
         // `populate_dependencies` canonicalizes its argument, so the parent must exist.
@@ -265,27 +301,39 @@ impl FetchArgs {
                     "failed to populate workspace deps at {}",
                     out_dir.join(WIT_DEPS_DIR).display(),
                 )
-            })
+            })?;
+
+        // Only commit the lock once the deps were written successfully
+        lock_file
+            .write()
+            .await
+            .with_context(|| format!("failed to commit lock file at {}", lock_path.display()))
     }
 
-    /// Iterate `dirs` and run [`wit::fetch_dependencies`] unioning each call's resolved lock entries into a
-    /// single set.
+    /// Iterate the directories and run [`wit::fetch_dependencies`], unioning each call's resolved
+    /// lock entries into a single set.
     /// `fetch_dependencies` replaces [`LockFile`] packages on every call so we snapshot
     /// between calls to avoid losing earlier entries.
-    async fn fetch_into_lock(
+    async fn run_dirs(
         &self,
-        dirs: &[PathBuf],
-        manifest: &Manifest,
+        common: &Common,
         output: OutputType,
+        mode: ResolveMode,
         lock_path: PathBuf,
     ) -> anyhow::Result<()> {
-        let client = self.common.get_client().await?;
+        let client = common.get_client().await?;
         let mut lock_file = load_or_create_lock(&lock_path).await?;
+
+        // Dropping the pins makes the resolver pick the latest release matching each
+        // requirement instead of reusing what the lock file already recorded.
+        if mode == ResolveMode::Breaking {
+            lock_file.packages.clear();
+        }
 
         let mut union: BTreeSet<LockedPackage> = BTreeSet::new();
         merge_locked_packages(&mut union, std::mem::take(&mut lock_file.packages));
-        for dir in dirs {
-            wit::fetch_dependencies(manifest, dir, &mut lock_file, client.clone(), output)
+        for dir in &self.dirs {
+            wit::fetch_dependencies(&self.manifest, dir, &mut lock_file, client.clone(), output)
                 .await
                 .with_context(|| format!("failed to fetch dependencies for {}", dir.display()))?;
             merge_locked_packages(&mut union, std::mem::take(&mut lock_file.packages));
@@ -294,6 +342,18 @@ impl FetchArgs {
 
         lock_file.write().await?;
         Ok(())
+    }
+}
+
+impl FetchArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let ctx = WorkspaceContext::load(self.dir.clone()).await?;
+        ctx.run(
+            &self.common,
+            self.output_type.unwrap_or_default(),
+            ResolveMode::Locked,
+        )
+        .await
     }
 }
 
@@ -337,23 +397,13 @@ fn merge_locked_packages(acc: &mut BTreeSet<LockedPackage>, incoming: BTreeSet<L
 
 impl UpdateArgs {
     pub async fn run(self) -> anyhow::Result<()> {
-        check_dir(&self.dir).await?;
-        let client = self.common.get_client().await?;
-        let manifest = Manifest::load().await?;
-        let mut lock_file = LockFile::load(false).await?;
-        // Clear the lock file since we're updating it
-        lock_file.packages.clear();
-        wit::fetch_dependencies(
-            &manifest,
-            self.dir,
-            &mut lock_file,
-            client,
+        let ctx = WorkspaceContext::load(self.dir.clone()).await?;
+        ctx.run(
+            &self.common,
             self.output_type.unwrap_or_default(),
+            ResolveMode::Breaking,
         )
-        .await?;
-        // Now write out the lock file since everything else succeeded
-        lock_file.write().await?;
-        todo!()
+        .await
     }
 }
 
