@@ -20,6 +20,8 @@ use crate::{ContentStream, Release};
 
 use super::Cache;
 
+const LAYOUT_DIR: &str = "v2";
+
 #[derive(Clone)]
 pub struct FileCache {
     root: PathBuf,
@@ -57,14 +59,24 @@ impl FileCache {
 
     /// Returns the path of the blob with the given digest.
     fn data_path(&self, digest: &ContentDigest) -> PathBuf {
-        let name = digest.to_string();
-        // On NTFS, `sha256:<hex>` names an alternate data stream of a file
-        // called `sha256`, which can be written to but not renamed onto.
-        if cfg!(windows) {
-            self.root.join(name.replace(':', "-"))
-        } else {
-            self.root.join(name)
+        match digest {
+            ContentDigest::Sha256 { hex } => self
+                .root
+                .join(LAYOUT_DIR)
+                .join("blobs")
+                .join("sha256")
+                .join(hex),
         }
+    }
+
+    /// Returns the path of the cached release metadata.
+    fn release_path(&self, package: &PackageRef, version: &Version) -> PathBuf {
+        self.root
+            .join(LAYOUT_DIR)
+            .join("releases")
+            .join(package.namespace().as_ref())
+            .join(package.name().as_ref())
+            .join(format!("{version}.json"))
     }
 }
 
@@ -121,6 +133,11 @@ async fn open_and_digest(path: &Path) -> std::io::Result<Option<(std::fs::File, 
 impl Cache for FileCache {
     async fn put_data(&self, digest: ContentDigest, data: ContentStream) -> Result<(), Error> {
         let path = self.data_path(&digest);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| Error::CacheError(e.into()))?;
+        }
         // Write to a temporary file and move it into place only once the
         // content is complete and matches its digest, so an interrupted or
         // corrupt download never appears under the digest's name.
@@ -183,9 +200,12 @@ impl Cache for FileCache {
     }
 
     async fn put_release(&self, package: &PackageRef, release: &Release) -> Result<(), Error> {
-        let path = self
-            .root
-            .join(format!("{}-{}.json", package, release.version));
+        let path = self.release_path(package, &release.version);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| Error::CacheError(e.into()))?;
+        }
         tokio::fs::write(
             path,
             serde_json::to_string(&ReleaseInfoBorrowed::from(release)).map_err(|e| {
@@ -202,7 +222,7 @@ impl Cache for FileCache {
         package: &PackageRef,
         version: &Version,
     ) -> Result<Option<Release>, Error> {
-        let path = self.root.join(format!("{package}-{version}.json"));
+        let path = self.release_path(package, version);
         let exists = tokio::fs::try_exists(&path).await.map_err(|e| {
             Error::CacheError(anyhow::anyhow!("Error checking if file exists: {e}"))
         })?;
@@ -240,11 +260,20 @@ mod tests {
     }
 
     async fn entries(cache: &FileCache) -> Vec<PathBuf> {
-        let mut dir = tokio::fs::read_dir(&cache.root).await.unwrap();
         let mut paths = Vec::new();
-        while let Some(entry) = dir.next_entry().await.unwrap() {
-            paths.push(entry.path());
+        let mut dirs = vec![cache.root.clone()];
+        while let Some(dir) = dirs.pop() {
+            let mut entries = tokio::fs::read_dir(dir).await.unwrap();
+            while let Some(entry) = entries.next_entry().await.unwrap() {
+                let path = entry.path();
+                if entry.file_type().await.unwrap().is_dir() {
+                    dirs.push(path);
+                } else {
+                    paths.push(path);
+                }
+            }
         }
+        paths.sort();
         paths
     }
 
@@ -310,10 +339,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cache = FileCache::new(temp.path()).await.unwrap();
         let digest = digest_of(b"complete");
-        // What an interrupted write by an older version leaves behind.
-        tokio::fs::write(cache.data_path(&digest), b"compl")
+        // A truncated blob left behind by an interrupted write.
+        let path = cache.data_path(&digest);
+        tokio::fs::create_dir_all(path.parent().unwrap())
             .await
             .unwrap();
+        tokio::fs::write(path, b"compl").await.unwrap();
 
         assert!(cached(&cache, &digest).await.is_none());
 
@@ -326,5 +357,37 @@ mod tests {
             .unwrap();
         assert_eq!(cached(&cache, &digest).await.unwrap(), &b"complete"[..]);
         assert_eq!(entries(&cache).await, [cache.data_path(&digest)]);
+    }
+
+    #[tokio::test]
+    async fn cache_paths_are_filesystem_safe_and_releases_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(temp.path()).await.unwrap();
+        let package: PackageRef = "wasi:http".parse().unwrap();
+        let version: Version = "0.2.0".parse().unwrap();
+        let release = Release {
+            version: version.clone(),
+            content_digest: digest_of(b"complete"),
+        };
+
+        cache.put_release(&package, &release).await.unwrap();
+
+        let release_path = cache.release_path(&package, &version);
+        let blob_path = cache.data_path(&release.content_digest);
+        for path in [&release_path, &blob_path] {
+            assert!(
+                path.components()
+                    .all(|c| !c.as_os_str().to_string_lossy().contains(':'))
+            );
+        }
+        assert_eq!(entries(&cache).await, [release_path]);
+
+        let got = cache
+            .get_release(&package, &version)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.version, version);
+        assert_eq!(got.content_digest, release.content_digest);
     }
 }
